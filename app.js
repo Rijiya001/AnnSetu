@@ -288,9 +288,6 @@ function setStatus(kind, text) {
   $('status-dot').className = `status-dot ${kind || ''}`;
 }
 
-const GOV_RESOURCE_ID = '9ef84268-d588-465a-a308-a864a43d0070';
-const DEFAULT_API_KEY = '579b464db66ec23bdd00000153a305cfec644f46529532df2fa82913';
-
 function getFallbackRecords(filters = {}) {
   let raw = [];
   try {
@@ -342,68 +339,35 @@ function mergeRecords(existing = [], incoming = []) {
 }
 
 async function getRecords(filters = {}) {
-  const tryFetch = async (targetUrl, timeoutMs = 6000) => {
-    const res = await fetch(targetUrl, {
+  if (location.protocol === 'file:') {
+    return getFallbackRecords(filters);
+  }
+
+  const u = new URL('/api/prices', location.origin);
+  for (const [field, value] of Object.entries(filters)) {
+    if (value) u.searchParams.set(field.toLowerCase(), value);
+  }
+
+  try {
+    const res = await fetch(u, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: AbortSignal.timeout(6000)
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json().catch(() => ({}));
     if (data.status === 'error' || !Array.isArray(data.records) || data.records.length === 0) {
       throw new Error(data.message || 'No records returned');
     }
-    return data.records.map(normalise);
-  };
 
-  const getLocalProxyUrl = () => {
-    const u = new URL('/api/prices', location.origin);
-    for (const [field, value] of Object.entries(filters)) {
-      if (value) u.searchParams.set(field.toLowerCase(), value);
+    const records = data.records.map(normalise);
+    if (!data.is_fallback && !filters.commodity && !filters.state) {
+      try { localStorage.setItem('annsetu.cached_records', JSON.stringify(records)); } catch (_) {}
     }
-    return u;
-  };
-
-  const getDirectGovUrl = () => {
-    const u = new URL(`https://api.data.gov.in/resource/${GOV_RESOURCE_ID}`);
-    u.searchParams.set('api-key', DEFAULT_API_KEY);
-    u.searchParams.set('format', 'json');
-    u.searchParams.set('limit', '1000');
-    for (const [field, value] of Object.entries(filters)) {
-      if (value) {
-        let v = value.trim();
-        if (v.toLowerCase() === v) {
-          v = v.replace(/\b[a-z]/g, c => c.toUpperCase());
-        }
-        u.searchParams.set(`filters[${field}]`, v);
-      }
-    }
-    return u;
-  };
-
-  // 1. Try our smart /api/prices proxy first (fast, same-origin, auto-fallbacks with 200 on 502)
-  try {
-    const records = await tryFetch(getLocalProxyUrl(), 6000);
-    if (records.length) {
-      if (!filters.commodity && !filters.state) {
-        try { localStorage.setItem('annsetu.cached_records', JSON.stringify(records)); } catch (_) {}
-      }
-      return records;
-    }
-  } catch (errProxy) {
-    // 2. Direct data.gov.in fallback
-    try {
-      const records = await tryFetch(getDirectGovUrl(), 5000);
-      if (records.length) {
-        if (!filters.commodity && !filters.state) {
-          try { localStorage.setItem('annsetu.cached_records', JSON.stringify(records)); } catch (_) {}
-        }
-        return records;
-      }
-    } catch (_) {}
+    return records;
+  } catch (_) {
+    // Robust fallback: Return cached/benchmark records (so UI never breaks on offline or closed market)
+    return getFallbackRecords(filters);
   }
-
-  // 3. Robust fallback: Return authentic benchmark records (so UI never breaks on 502 or closed market)
-  return getFallbackRecords(filters);
 }
 
 function selectedRecords() {

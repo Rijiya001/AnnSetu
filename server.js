@@ -4,9 +4,15 @@ const path = require('node:path');
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
-const DEFAULT_KEY = '579b464db66ec23bdd00000153a305cfec644f46529532df2fa82913';
-let currentKey = (process.env.DATA_GOV_IN_API_KEY || DEFAULT_KEY).trim();
 const RESOURCE = '9ef84268-d588-465a-a308-a864a43d0070';
+const PUBLIC_FILES = new Set([
+  'index.html',
+  'styles.css',
+  'fallback-data.js',
+  'app.js',
+  'favicon.svg',
+  'favicon.ico'
+]);
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -16,67 +22,98 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.png': 'image/png'
 };
+const SECURITY_HEADERS = {
+  'X-Frame-Options': 'SAMEORIGIN',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin'
+};
+
+function loadApiKey() {
+  const fromEnv = (process.env.DATA_GOV_IN_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+  if (fromEnv) return fromEnv;
+  try {
+    const raw = fs.readFileSync(path.join(ROOT, '.env'), 'utf8');
+    const match = raw.match(/^\s*DATA_GOV_IN_API_KEY\s*=\s*(.+)\s*$/m);
+    if (match) return match[1].trim().replace(/^["']|["']$/g, '');
+  } catch (_) {}
+  return '';
+}
+
+const currentKey = loadApiKey();
+
+function sanitizeParam(raw) {
+  return String(raw || '')
+    .trim()
+    .slice(0, 64)
+    .replace(/[^\p{L}\p{N}\s.,()/&'-]/gu, '');
+}
 
 async function route(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Method not allowed');
+  }
+
+  const url = new URL(req.url, 'http://localhost');
 
   if (url.pathname === '/api/prices') {
     res.setHeader('Cache-Control', 'no-store');
-    const activeKey = currentKey;
+    const cleanParams = {
+      commodity: sanitizeParam(url.searchParams.get('commodity')),
+      state: sanitizeParam(url.searchParams.get('state')),
+      district: sanitizeParam(url.searchParams.get('district'))
+    };
 
-    if (!activeKey) {
-      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({
-        error: 'API key missing',
-        message: 'DATA_GOV_IN_API_KEY is not configured on the server.'
-      }));
-    }
+    if (currentKey) {
+      const api = new URL(`https://api.data.gov.in/resource/${RESOURCE}`);
+      api.searchParams.set('api-key', currentKey);
+      api.searchParams.set('format', 'json');
+      api.searchParams.set('limit', '1000');
 
-    const api = new URL(`https://api.data.gov.in/resource/${RESOURCE}`);
-    api.searchParams.set('api-key', activeKey);
-    api.searchParams.set('format', 'json');
-    api.searchParams.set('limit', '1000');
-
-    for (const field of ['commodity', 'state', 'district']) {
-      let value = (url.searchParams.get(field) || '').trim();
-      if (value) {
-        // AGMARKNET data.gov.in filters are case-sensitive. Capitalize first letter of each word if lowercase.
-        if (value.toLowerCase() === value) {
-          value = value.replace(/\b[a-z]/g, c => c.toUpperCase());
-        }
-        api.searchParams.set(`filters[${field}]`, value);
-      }
-    }
-
-    try {
-      const activeFilters = ['commodity', 'state', 'district']
-        .filter(f => api.searchParams.has(`filters[${f}]`))
-        .map(f => `${f}=${api.searchParams.get(`filters[${f}]`)}`)
-        .join(', ');
-      console.log(`[API] Requesting official AGMARKNET data${activeFilters ? ` (${activeFilters})` : ''}...`);
-
-      const upstream = await fetch(api, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(20000)
-      });
-      const body = await upstream.text();
-
-      if (upstream.ok) {
-        try {
-          const parsed = JSON.parse(body);
-          if (Array.isArray(parsed.records) && parsed.records.length > 0) {
-            console.log(`[API] Received ${parsed.records.length} records from data.gov.in.`);
-            res.writeHead(200, {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-store'
-            });
-            return res.end(body);
+      for (const field of ['commodity', 'state', 'district']) {
+        let value = cleanParams[field];
+        if (value) {
+          // AGMARKNET data.gov.in filters are case-sensitive. Capitalize first letter of each word if lowercase.
+          if (value.toLowerCase() === value) {
+            value = value.replace(/\b[a-z]/g, c => c.toUpperCase());
           }
-        } catch (_) {}
+          api.searchParams.set(`filters[${field}]`, value);
+        }
       }
-      console.warn(`[API] data.gov.in responded with non-JSON or status ${upstream.status}. Serving latest reported fallback data.`);
-    } catch (error) {
-      console.warn(`[API] Upstream request failed (${error.message}). Serving latest reported fallback data.`);
+
+      try {
+        const activeFilters = ['commodity', 'state', 'district']
+          .filter(f => api.searchParams.has(`filters[${f}]`))
+          .map(f => `${f}=${api.searchParams.get(`filters[${f}]`)}`)
+          .join(', ');
+        console.log(`[API] Requesting official AGMARKNET data${activeFilters ? ` (${activeFilters})` : ''}...`);
+
+        const upstream = await fetch(api, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000)
+        });
+        const body = await upstream.text();
+
+        if (upstream.ok) {
+          try {
+            const parsed = JSON.parse(body);
+            if (Array.isArray(parsed.records) && parsed.records.length > 0) {
+              console.log(`[API] Received ${parsed.records.length} records from data.gov.in.`);
+              res.writeHead(200, {
+                ...SECURITY_HEADERS,
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store'
+              });
+              return res.end(body);
+            }
+          } catch (_) {}
+        }
+        console.warn(`[API] data.gov.in responded with non-JSON or status ${upstream.status}. Serving latest reported fallback data.`);
+      } catch (error) {
+        console.warn(`[API] Upstream request failed (${error.message}). Serving latest reported fallback data.`);
+      }
+    } else {
+      console.warn('[API] DATA_GOV_IN_API_KEY not configured. Serving latest reported fallback data.');
     }
 
     // Fallback: serve authentic latest reported benchmark records
@@ -85,36 +122,45 @@ async function route(req, res) {
       fallback = require('./fallback-data.js');
     } catch (_) {}
 
-    const reqCrop = (url.searchParams.get('commodity') || '').toLowerCase().trim();
-    const reqState = (url.searchParams.get('state') || '').toLowerCase().trim();
-    const reqDist = (url.searchParams.get('district') || '').toLowerCase().trim();
+    const reqCrop = cleanParams.commodity.toLowerCase();
+    const reqState = cleanParams.state.toLowerCase();
+    const reqDist = cleanParams.district.toLowerCase();
 
     if (reqCrop) fallback = fallback.filter(r => (r.commodity || '').toLowerCase().includes(reqCrop) || reqCrop.includes((r.commodity || '').toLowerCase()));
     if (reqState) fallback = fallback.filter(r => (r.state || '').toLowerCase() === reqState);
     if (reqDist) fallback = fallback.filter(r => (r.district || '').toLowerCase() === reqDist);
 
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store'
     });
     return res.end(JSON.stringify({ status: 'ok', records: fallback, total: fallback.length, is_fallback: true }));
   }
 
-  let file = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
-  file = path.resolve(ROOT, `.${file}`);
-  if (!file.startsWith(ROOT + path.sep) && file !== path.join(ROOT, 'index.html')) {
-    res.writeHead(403);
-    return res.end('Forbidden');
+  let requestedPath = '';
+  try {
+    requestedPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+  } catch (_) {
+    res.writeHead(400, SECURITY_HEADERS);
+    return res.end('Bad request');
   }
 
+  const relativeName = requestedPath.replace(/^\/+/, '');
+  if (!PUBLIC_FILES.has(relativeName)) {
+    res.writeHead(404, SECURITY_HEADERS);
+    return res.end('Not found');
+  }
+
+  const file = path.join(ROOT, relativeName);
   fs.readFile(file, (err, content) => {
     if (err) {
-      res.writeHead(404);
+      res.writeHead(404, SECURITY_HEADERS);
       return res.end('Not found');
     }
     res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'X-Content-Type-Options': 'nosniff'
+      ...SECURITY_HEADERS,
+      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream'
     });
     res.end(content);
   });
@@ -158,4 +204,8 @@ function startServer(port, maxAttempts = 10) {
   });
 }
 
-startServer(PORT);
+if (require.main === module) {
+  startServer(PORT);
+}
+
+module.exports = { route, startServer };
